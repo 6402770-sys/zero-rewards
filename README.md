@@ -200,7 +200,7 @@ app/            the Android app: Compose UI, notifications, and the services
                 that run the farm (ZeroAccessibilityService, FarmerForegroundService)
 farmer-core/    the automation itself, plus the local database
   runner/       one runner per activity, put together by FarmRun
-  automation/   gesture helpers and BingPackage, the on-screen text it looks for
+  automation/   gesture helpers and Label, every on-screen text and id it looks for
   search/       search terms (Wikipedia + word lists)
   market/       per-market language settings
   scheduler/    cleanup for the old nightly job (removed in v0.1.3)
@@ -208,9 +208,11 @@ farmer-core/    the automation itself, plus the local database
 
 ### When Bing changes its UI
 
-Each step finds Bing's screens by their text, and most of those strings live in
-[`BingPackage.kt`](farmer-core/src/main/kotlin/com/zero/rewards/core/automation/BingPackage.kt),
-so many fixes are a label update there. Before changing how a runner finds
+Each step finds Bing's screens by their text and ids, which all live in
+[`Label.kt`](farmer-core/src/main/kotlin/com/zero/rewards/core/automation/Label.kt).
+When Bing only renamed something, add the new name to
+[`bing-labels.json`](bing-labels.json) on `main`: phones pick it up on their next
+run, with no new APK. Anything bigger needs a code change. Before changing how a runner finds
 something, capture a fresh dump of that screen's structure first: guessing
 Bing's layout wastes far more time than it saves.
 
