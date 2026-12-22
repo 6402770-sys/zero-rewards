@@ -11,6 +11,7 @@ import com.zero.rewards.ZeroApp
 import com.zero.rewards.core.db.FarmerDatabase
 import com.zero.rewards.core.log.FarmerLog
 import com.zero.rewards.core.runner.FarmRun
+import com.zero.rewards.notifications.RunAlerts
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -65,6 +66,7 @@ class FarmerForegroundService : Service() {
         val host = ZeroAccessibilityService.get()
         if (host == null) {
             FarmerLog.e("accessibility service not bound; aborting")
+            RunAlerts.accessibilityOff(applicationContext)
             synchronized(queueLock) { pending.clear() }
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf(startId); return START_NOT_STICKY
@@ -87,6 +89,7 @@ class FarmerForegroundService : Service() {
                     }
                     FarmerLog.i("service: starting ${account.label}")
                     runCatching { FarmRun(applicationContext, db, host).execute(account) }
+                        .onSuccess { RunAlerts.update(applicationContext, account, it) }
                         .onFailure { FarmerLog.e("farm crashed for ${account.label}", it) }
                 }
             } finally {

@@ -31,10 +31,18 @@ class ZeroApp : Application() {
         ).apply {
             description = getString(R.string.notif_channel_desc)
         }
-        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        val problems = NotificationChannel(
+            CHANNEL_PROBLEMS,
+            getString(R.string.notif_problems_name),
+            NotificationManager.IMPORTANCE_DEFAULT,
+        ).apply {
+            description = getString(R.string.notif_problems_desc)
+        }
+        getSystemService(NotificationManager::class.java).createNotificationChannels(listOf(channel, problems))
     }
 
     companion object {
         const val CHANNEL_FARMER = "zero_farmer"
+        const val CHANNEL_PROBLEMS = "zero_problems"
     }
 }

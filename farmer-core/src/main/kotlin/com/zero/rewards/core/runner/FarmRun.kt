@@ -4,6 +4,7 @@ import android.content.Context
 import com.zero.rewards.core.account.Account
 import com.zero.rewards.core.automation.AutomationHost
 import com.zero.rewards.core.automation.BingPrimitives
+import com.zero.rewards.core.automation.LabelUpdates
 import com.zero.rewards.core.db.FarmerDatabase
 import com.zero.rewards.core.db.entity.PointLedgerEntity
 import com.zero.rewards.core.db.entity.RunEntity
@@ -13,7 +14,9 @@ import com.zero.rewards.core.market.MarketConfig
 import com.zero.rewards.core.search.StaticTermSource
 import com.zero.rewards.core.search.TermPool
 import com.zero.rewards.core.search.WikipediaRandomSource
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlin.random.Random
 
 /**
@@ -26,15 +29,15 @@ import kotlin.random.Random
  *   3. More activities (variable tasks)    — scroll to section, tap each pending
  *   4. Search N times
  *   5. Read-to-earn (up to 10 articles)
- *   6. Final sweep — re-run intervalos / daily_set / more_activities to
- *      catch anything the first pass missed (lazy-loaded tiles, race
- *      conditions, section drift).
+ *   6. Final sweep — read the Rewards hub, retry whatever it still shows as
+ *      pending, and take the account's real balance from it.
  */
 class FarmRun(
-    @Suppress("unused") private val context: Context,
+    private val context: Context,
     private val db: FarmerDatabase,
     private val host: AutomationHost,
 ) {
+    private val health = RunHealth()
 
     private fun newPool(account: Account): TermPool {
         val market = MarketConfig.forCode(account.market) ?: MarketConfig.DEFAULT
@@ -45,7 +48,8 @@ class FarmRun(
         return TermPool(sources)
     }
 
-    suspend fun execute(account: Account): Long {
+    /** Runs every enabled phase and returns the ones that are broken. */
+    suspend fun execute(account: Account): List<RunProblem> {
         val startedAt = System.currentTimeMillis()
         val runId = db.runDao().insertRun(
             RunEntity(
@@ -68,15 +72,18 @@ class FarmRun(
                     errorMessage = "AccessibilityService not enabled",
                 ),
             )
-            return runId
+            return listOf(RunProblem(Phase.HUB, "Accessibility is off"))
         }
 
+        LabelUpdates.refresh(context)
         val primitives = BingPrimitives(host)
         val switcher = BingAccountSwitcher(primitives)
+        val panel = BingRewardsPanel(primitives)
         val pool = newPool(account)
 
         var totalPoints = 0
-        var errorMsg: String? = null
+        var balanceBefore: Int? = null
+        var balanceAfter: Int? = null
 
         try {
             // Defensive relaunch: kill any leftover Bing state from a prior run
@@ -91,21 +98,23 @@ class FarmRun(
             // BingAccountSwitcher short-circuits if the target is already the active
             // account, returning Ok without any UI changes.
             if (account.bingEmail.isNotBlank()) {
-                errorMsg = runPhase(runId, "switch_account", null, errorMsg,
-                    pointsAccum = { totalPoints += it }, account = account) {
+                val switched = runPhase(runId, Phase.SWITCH_ACCOUNT, null, { totalPoints += it }, account) {
                     if (StructureDumpMode.SWITCHER) {
                         switcher.dumpStructure()
                         TaskResult.Skipped("structure dump mode — see SWITCHER DUMP log")
                     } else if (switcher.switchTo(account.bingEmail)) TaskResult.Ok(0, "on ${account.bingEmail}")
-                    else TaskResult.Failed("could not switch to ${account.bingEmail}")
+                    else TaskResult.Failed("couldn't switch to this account")
                 }
+                // Going on would farm, and save the points of, whichever account is open.
+                if (!switched) throw IllegalStateException("couldn't switch account")
                 delay(Random.nextLong(800L, 2_000L))
             }
 
+            balanceBefore = panel.openHub()?.balance
+
             // Phase 1: Intervalos diarios — tap streak coin tiles (top of hub).
             if (account.farmIntervalos) {
-                errorMsg = runPhase(runId, "intervalos", null, errorMsg,
-                    pointsAccum = { totalPoints += it }, account = account) {
+                runPhase(runId, Phase.INTERVALOS, null, { totalPoints += it }, account) {
                     BingIntervalosRunner(primitives).run(account)
                 }
                 delay(Random.nextLong(1_000L, 2_500L))
@@ -113,26 +122,23 @@ class FarmRun(
 
             // Phase 2: Daily set — scroll to CONJUNTO DIARIO section, tap pending tiles.
             if (account.farmDailySet) {
-                errorMsg = runPhase(runId, "daily_set", null, errorMsg,
-                    pointsAccum = { totalPoints += it }, account = account) {
-                    BingDailySetRunner(primitives).run(account)
+                runPhase(runId, Phase.DAILY_SET, null, { totalPoints += it }, account) {
+                    BingHubTasksRunner(primitives, HubSection.DAILY_SET).run(account)
                 }
                 delay(Random.nextLong(1_500L, 4_000L))
             }
 
             // Phase 3: More activities — scroll to MÁS ACTIVIDADES, tap all pending.
             if (account.farmMoreActivities) {
-                errorMsg = runPhase(runId, "more_activities", null, errorMsg,
-                    pointsAccum = { totalPoints += it }, account = account) {
-                    BingMoreActivitiesRunner(primitives).run(account)
+                runPhase(runId, Phase.MORE_ACTIVITIES, null, { totalPoints += it }, account) {
+                    BingHubTasksRunner(primitives, HubSection.MORE_ACTIVITIES).run(account)
                 }
                 delay(Random.nextLong(2_000L, 5_000L))
             }
 
             // Phase 4: Search.
             if (account.farmSearch && account.searchCount > 0) {
-                errorMsg = runPhase(runId, "search", null, errorMsg,
-                    pointsAccum = { totalPoints += it }, account = account) {
+                runPhase(runId, Phase.SEARCH, null, { totalPoints += it }, account) {
                     BingSearchRunner(primitives, pool).run(account, account.searchCount)
                 }
                 delay(Random.nextLong(2_000L, 5_000L))
@@ -140,68 +146,73 @@ class FarmRun(
 
             // Phase 5: Read-to-earn.
             if (account.farmReadToEarn) {
-                errorMsg = runPhase(runId, "read_to_earn", null, errorMsg,
-                    pointsAccum = { totalPoints += it }, account = account) {
+                runPhase(runId, Phase.READ_TO_EARN, null, { totalPoints += it }, account) {
                     BingReadToEarnRunner(primitives).run(account)
                 }
                 delay(Random.nextLong(1_500L, 3_500L))
             }
 
-            // Phase 6: Final sweep — re-run tile-based phases to catch anything
-            // the first pass missed. Each runner is idempotent (already-claimed
-            // tiles no-op silently), so this is safe and cheap when there's
-            // nothing left to do.
-            FarmerLog.i("final sweep: re-checking intervalos / daily_set / more_activities")
-            if (account.farmIntervalos) {
-                errorMsg = runPhase(runId, "intervalos", "sweep", errorMsg,
-                    pointsAccum = { totalPoints += it }, account = account) {
-                    BingIntervalosRunner(primitives).run(account)
+            // Phase 6: Final sweep — the hub says what is still pending, so only
+            // that gets retried.
+            val hub = panel.openHub()
+            if (hub == null) {
+                health.failed(Phase.HUB, "couldn't read the Rewards page")
+                ScreenReport.save(context, host, Phase.HUB, "couldn't read the Rewards page")
+            } else {
+                for ((enabled, phase, section) in listOf(
+                    Triple(account.farmDailySet, Phase.DAILY_SET, HubSection.DAILY_SET),
+                    Triple(account.farmMoreActivities, Phase.MORE_ACTIVITIES, HubSection.MORE_ACTIVITIES),
+                )) {
+                    val left = hub.pending(section)?.size ?: 0
+                    if (!enabled || left == 0) continue
+                    FarmerLog.i("final sweep: $left still pending in ${phase.kind}")
+                    runPhase(runId, phase, "sweep", { totalPoints += it }, account) {
+                        BingHubTasksRunner(primitives, section).run(account)
+                    }
                 }
-                delay(Random.nextLong(1_000L, 2_000L))
+                val end = panel.openHub() ?: hub
+                balanceAfter = end.balance
+                FarmerLog.i("[${account.label}] hub: balance ${balanceBefore ?: '?'} -> ${end.balance ?: '?'}, " +
+                    "today ${end.today?.done}/${end.today?.max}, " +
+                    "more ${end.moreActivities?.done}/${end.moreActivities?.max}")
             }
-            if (account.farmDailySet) {
-                errorMsg = runPhase(runId, "daily_set", "sweep", errorMsg,
-                    pointsAccum = { totalPoints += it }, account = account) {
-                    BingDailySetRunner(primitives).run(account)
-                }
-                delay(Random.nextLong(1_000L, 2_000L))
-            }
-            if (account.farmMoreActivities) {
-                errorMsg = runPhase(runId, "more_activities", "sweep", errorMsg,
-                    pointsAccum = { totalPoints += it }, account = account) {
-                    BingMoreActivitiesRunner(primitives).run(account)
-                }
-            }
+            primitives.backToBingHome()
             FarmerLog.i("final sweep complete for ${account.label}")
         } catch (t: Throwable) {
-            errorMsg = t.message
-            FarmerLog.e("run crashed for ${account.label}", t)
+            currentCoroutineContext().ensureActive() // Stopped by the user: not a failure.
+            FarmerLog.e("run ended early for ${account.label}", t)
+            if (health.problems.isEmpty()) health.failed(Phase.HUB, "stopped by an error: ${t.message}")
         }
 
+        val problems = health.problems
         val finishedAt = System.currentTimeMillis()
-        val newPoints = account.lastKnownPoints + totalPoints
+        // Bing's own balance when it could be read; the sum of the phases otherwise.
+        val pointsBefore = balanceBefore ?: account.lastKnownPoints
+        val newPoints = balanceAfter ?: (pointsBefore + totalPoints)
         db.runDao().updateRun(
             RunEntity(
                 id = runId, accountId = account.id,
                 startedAtEpochMs = startedAt, finishedAtEpochMs = finishedAt,
-                status = if (errorMsg == null) "ok" else "partial",
-                pointsBefore = account.lastKnownPoints, pointsAfter = newPoints,
-                errorMessage = errorMsg,
+                status = if (problems.isEmpty()) "ok" else "partial",
+                pointsBefore = pointsBefore, pointsAfter = newPoints,
+                errorMessage = problems.takeIf { it.isNotEmpty() }?.joinToString(", ") { it.phase.title },
             ),
         )
-        db.accountDao().markRun(account.id, finishedAt, newPoints)
-        return runId
+        // An account that couldn't be opened didn't run today: the streak reminder must still fire.
+        if (problems.none { it.phase == Phase.SWITCH_ACCOUNT }) db.accountDao().markRun(account.id, finishedAt, newPoints)
+        return problems
     }
 
+    /** Runs one phase and records how it went. False when it failed. */
     private suspend fun runPhase(
         runId: Long,
-        kind: String,
+        phase: Phase,
         subKind: String?,
-        errorAccum: String?,
-        pointsAccum: (Int) -> Unit,
+        addPoints: (Int) -> Unit,
         account: Account,
         block: suspend () -> TaskResult,
-    ): String? {
+    ): Boolean {
+        val kind = phase.kind
         val taskStarted = System.currentTimeMillis()
         val taskId = db.runDao().insertTask(
             TaskEntity(
@@ -210,12 +221,16 @@ class FarmRun(
                 startedAtEpochMs = taskStarted, finishedAtEpochMs = null, detail = null,
             ),
         )
-        val result = runCatching { block() }.getOrElse { TaskResult.Failed("exception: ${it.message}", it) }
+        val result = runCatching { block() }.getOrElse {
+            currentCoroutineContext().ensureActive() // Stopped by the user: not a failure.
+            TaskResult.Failed("exception: ${it.message}", it)
+        }
         val finishedAt = System.currentTimeMillis()
         val label = subKind?.let { "$kind/$it" } ?: kind
         return when (result) {
             is TaskResult.Ok -> {
-                pointsAccum(result.pointsClaimed)
+                health.worked(phase)
+                addPoints(result.pointsClaimed)
                 db.runDao().updateTask(
                     TaskEntity(
                         id = taskId, runId = runId, kind = kind, subKind = subKind,
@@ -229,9 +244,10 @@ class FarmRun(
                         delta = result.pointsClaimed, reason = label,
                     ),
                 )
-                errorAccum
+                true
             }
             is TaskResult.Skipped -> {
+                health.worked(phase)
                 db.runDao().updateTask(
                     TaskEntity(
                         id = taskId, runId = runId, kind = kind, subKind = subKind,
@@ -239,10 +255,12 @@ class FarmRun(
                         startedAtEpochMs = taskStarted, finishedAtEpochMs = finishedAt, detail = result.reason,
                     ),
                 )
-                errorAccum
+                true
             }
             is TaskResult.Failed -> {
                 FarmerLog.w("$label failed for ${account.label}: ${result.reason}", result.cause)
+                health.failed(phase, result.reason)
+                ScreenReport.save(context, host, phase, result.reason)
                 db.runDao().updateTask(
                     TaskEntity(
                         id = taskId, runId = runId, kind = kind, subKind = subKind,
@@ -250,7 +268,7 @@ class FarmRun(
                         startedAtEpochMs = taskStarted, finishedAtEpochMs = finishedAt, detail = result.reason,
                     ),
                 )
-                errorAccum ?: result.reason
+                false
             }
         }
     }

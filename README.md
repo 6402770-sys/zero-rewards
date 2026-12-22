@@ -128,12 +128,18 @@ every activity turned on.
 - Your accounts and settings stay on the phone, and Android backups exclude them.
 - Zero Rewards has no analytics and no server of its own. It only goes online to:
   - fetch random Wikipedia article titles for search terms;
-  - load the developer's GitHub avatar on the *Credits* screen.
+  - load the developer's GitHub avatar on the *Credits* screen;
+  - download [`bing-labels.json`](bing-labels.json) from this repository before each run.
+    It lists extra words and ids to look for when Bing renames something, so small
+    changes get fixed without a new APK. Nothing about you or your phone is sent.
 - The Bing app talks to Microsoft as it always does.
 - The Accessibility service only acts on the Bing app.
 - Read to earn takes screenshots of the Bing screen to tell whether a feed card is
   an autoplaying video (it skips those). They are shrunk, compared in memory and
   thrown away: nothing is saved or sent anywhere.
+- When a step fails, a text copy of what Bing was showing is saved in the app's own
+  folder to help fix it. Emails are removed, but other text on that screen, such as
+  your points, stays. It never leaves the phone and only the last 12 are kept.
 
 ## Troubleshooting
 
@@ -150,11 +156,13 @@ Set *Settings → Apps → Zero Rewards → Battery* to *Unrestricted*. Some pho
 stop background apps aggressively.
 
 **A step stopped working after Bing updated.**
-Bing probably changed that screen. [Open an issue](https://github.com/6402770-sys/zero-rewards/issues)
-with the step that fails and, if you can, a log captured from a computer:
+You get a notification, and the account's card says what didn't work. Bing probably
+changed that screen. [Open an issue](https://github.com/6402770-sys/zero-rewards/issues)
+with the step that fails and, if you can, the report the app saved. Read it before
+posting it, since it shows what was on that screen. To copy it to a computer:
 
 ```bash
-adb logcat -s ZeroFarmer
+adb pull /sdcard/Android/data/com.zero.rewards/files/reports
 ```
 
 ## Build from source

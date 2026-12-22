@@ -11,34 +11,16 @@ import com.zero.rewards.core.log.FarmerLog
  *
  * Entry flow (per operator spec):
  *   1. Go to Bing Inicio (the home tab).
- *   2. Scroll down a few viewport fractions — the news feed (a WebView under
- *      the glance row) starts ~1.5 viewports below the search bar.
+ *   2. Scroll down a few viewport fractions — the news feed (cards under
+ *      the glance row) starts below the search bar.
  *   3. In the feed, pick cards that are neither ads nor videos. Tap each.
  *   4. Dwell 3-3.5 s inside the article — enough for the read credit.
  *   5. Back → scroll past the just-read article → next.
  *
  * Cap: 10 articles × 3 pts = 30 pts per day (Microsoft Rewards daily cap).
  *
- * Feed structure seen in the 2026-11-21 dump (screen 1080x2460, Bing 34.4.x):
- *   - The tap target of a card is its TITLE: a plain `View`, clickable, x=60,
- *     ~960 wide, 52..105 tall, contentDescription = headline, no text. A
- *     sibling TextView at the same bounds carries the same headline as text.
- *   - The title sits at the bottom of a non-clickable 960x775 image View.
- *     Below it: 'Ver más' / 'Compartir' Buttons and a 'Más como este'
- *     ToggleButton — never tapped.
- *   - A sticky header (search 'Buscar' Button, bottom ~333) covers the top
- *     of the viewport and the bottom nav starts at y~2200: titles outside
- *     that band are "visible" to accessibility but not tappable.
- *
- * Ad signals (any match → skip):
- *   - headline desc contains the word 'Anuncio' / 'Patrocinado'
- *   - a 'Patrocinado' text/desc or a 'Selección de anuncio' desc within the
- *     220 px below the title
- *   - an Image whose viewId starts with 'nativead' ending right above the title
- *
- * Video signals (UNVERIFIED — the dump had no video card): 'Reproducir' in the
- * desc, a known video platform in the desc, a 'Reproducir vídeo' desc or an
- * mm:ss badge inside the card's image area.
+ * The feed structure and the ad / video signals live in [BingFeed]. A video is
+ * recognised by motion in the card's image ([looksLikePlayingVideo]).
  */
 class BingReadToEarnRunner(
     private val primitives: BingPrimitives,
@@ -71,11 +53,12 @@ class BingReadToEarnRunner(
         if (target == null) {
             FarmerLog.w("[${account.label}] R2E DUMP: no non-ad card in the tappable band at SCROLL_6 — article not dumped")
         } else {
-            FarmerLog.i("[${account.label}] R2E DUMP: tapCoord on '${target.desc.take(60)}' ${target.tapTarget.describe()}")
-            primitives.host.tapCoord(target.tapTarget.centerX.toFloat(), target.tapTarget.centerY.toFloat())
+            FarmerLog.i("[${account.label}] R2E DUMP: tapCoord on '${target.desc.take(60)}' ${target.card.describe()}")
+            val (x, y) = titlePoint(target)
+            primitives.host.tapCoord(x, y)
             primitives.idle(4_000, 4_800)
             dump.snapshot("R2E/ARTICLE")
-            FarmerLog.d("R2E DUMP: after tap onFeed=${onFeed()} pkg=${primitives.host.currentPackage()}")
+            FarmerLog.d("R2E DUMP: after tap screen=${screen()} pkg=${primitives.host.currentPackage()}")
             primitives.host.back()
             primitives.idle(1_500, 2_200)
             dump.snapshot("R2E/AFTER_BACK")
@@ -92,20 +75,17 @@ class BingReadToEarnRunner(
     /** Read-only: what the feed selector finds at the current scroll position. */
     private suspend fun probeFeed(where: String) {
         val cards = findFeedCards()
-        FarmerLog.d("FEED PROBE @$where: cards=${cards.size} onFeed=${onFeed()}")
+        FarmerLog.d("FEED PROBE @$where: cards=${cards.size} screen=${screen()}")
         for (c in cards) {
-            FarmerLog.d("  card y=${c.tapTarget.boundsT}..${c.tapTarget.boundsB} ad=${c.isAd} video=${c.isVideo} desc='${c.desc.take(60)}'")
+            FarmerLog.d("  card y=${c.card.boundsT}..${c.card.boundsB} ad=${c.adSignals} video=${c.isVideo} desc='${c.desc.take(60)}'")
         }
     }
 
     /**
      * Diagnostic (replaces the farm while [StructureDumpMode.READ_TO_EARN_VIDEO_HUNT]
-     * is on). The 2026-11-21 dump showed ads are covered, but a card titled
-     * "Video: …" looked exactly like an article. Sweeps up to 14 feed positions,
-     * logs EVERY card once with its ad signals, whether it has the 'Compartir'
-     * meta row (ads don't) and how many nodes sit in its image area, snapshots
-     * the screen when a non-ad card lacks the meta row, and opens up to 2 "Video:"
-     * cards (tapCoord on the title) to dump what the player/article screen is.
+     * is on). Sweeps up to 14 feed positions, logs EVERY card once with its ad
+     * signals, snapshots the screen when the missing 'Más' menu is the only ad
+     * signal, and opens up to 2 "Video:" cards to dump what the player screen is.
      */
     private suspend fun videoHunt(account: Account): TaskResult {
         val dump = BingStructureDump(primitives.host)
@@ -119,44 +99,34 @@ class BingReadToEarnRunner(
         var opened = 0
         var anomalySnapshots = 0
         for (step in 1..14) {
-            val all = snapshotVisible()
             val cards = findFeedCards()
             var candidate: FeedCard? = null
             var anomaly = false
             for (c in cards) {
-                if (!seen.add(descKey(c.desc))) continue
-                val t = c.tapTarget
-                val signals = adSignals(t, c.desc, all)
-                val hasMeta = all.any { n ->
-                    n.boundsT in t.boundsB..(t.boundsB + 260) &&
-                        n.contentDescription?.trim().equals("Compartir", ignoreCase = true)
-                }
-                val inArea = all.count { n ->
-                    n.boundsT in (t.boundsB - 780)..(t.boundsB + 120) &&
-                        n.boundsL >= t.boundsL - 20 && n.boundsR <= t.boundsR + 20
-                }
-                FarmerLog.d("HUNT step=$step card y=${t.boundsT}..${t.boundsB} adSignals=$signals video=${c.isVideo} meta=$hasMeta areaNodes=$inArea desc='${c.desc.take(70)}'")
+                if (!seen.add(c.key)) continue
+                FarmerLog.d("HUNT step=$step card y=${c.card.boundsT}..${c.card.boundsB} adSignals=${c.adSignals} video=${c.isVideo} desc='${c.desc.take(70)}'")
                 if (candidate == null && c.isVideo && !c.isAd && opened < 2) candidate = c
-                if (!hasMeta && signals.isEmpty()) anomaly = true
+                if (c.adSignals == listOf("noMenu")) anomaly = true
             }
             if (anomaly && anomalySnapshots < 3) {
                 anomalySnapshots++
-                dump.snapshot("HUNT/NO_META_step$step")
+                dump.snapshot("HUNT/NO_MENU_step$step")
             }
             if (candidate != null) {
                 opened++
                 dump.snapshot("HUNT/VIDEO_CARD_FEED_step$step")
-                FarmerLog.i("[${account.label}] VIDEO HUNT: tapCoord on '${candidate.desc.take(60)}' ${candidate.tapTarget.describe()}")
-                primitives.host.tapCoord(candidate.tapTarget.centerX.toFloat(), candidate.tapTarget.centerY.toFloat())
+                FarmerLog.i("[${account.label}] VIDEO HUNT: tapCoord on '${candidate.desc.take(60)}' ${candidate.card.describe()}")
+                val (x, y) = titlePoint(candidate)
+                primitives.host.tapCoord(x, y)
                 primitives.idle(4_000, 4_800)
                 dump.snapshot("HUNT/VIDEO_ARTICLE_$opened")
-                FarmerLog.d("HUNT: after tap onFeed=${onFeed()}")
+                FarmerLog.d("HUNT: after tap screen=${screen()}")
                 primitives.host.back()
                 primitives.idle(1_500, 2_200)
             }
             primitives.scrollDown(0.7f); primitives.idle(700, 1_000)
         }
-        FarmerLog.i("[${account.label}] VIDEO HUNT: done — cards seen=${seen.size} videoOpened=$opened noMetaSnapshots=$anomalySnapshots")
+        FarmerLog.i("[${account.label}] VIDEO HUNT: done — cards seen=${seen.size} videoOpened=$opened noMenuSnapshots=$anomalySnapshots")
         primitives.backToBingHome()
         return TaskResult.Skipped("structure dump mode — see VIDEO HUNT log")
     }
@@ -164,6 +134,13 @@ class BingReadToEarnRunner(
     suspend fun run(account: Account): TaskResult {
         if (StructureDumpMode.READ_TO_EARN) return dumpStructure(account)
         if (StructureDumpMode.READ_TO_EARN_VIDEO_HUNT) return videoHunt(account)
+
+        // Ask the hub how much is left: 3 points per article.
+        val panel = BingRewardsPanel(primitives)
+        val hub = panel.openHub()
+        if (hub?.readingFinished == true) return TaskResult.Skipped("reading points already complete")
+        val before = hub?.reading
+        val target = before?.let { minOf(targetArticles, (it.max - it.done + 2) / 3) } ?: targetArticles
 
         // Reach Inicio. backToBingHome handles the "already there / tap
         // Inicio tab / relaunch" cascade internally.
@@ -188,7 +165,7 @@ class BingReadToEarnRunner(
             if (findFeedCards().isEmpty()) {
                 FarmerLog.w("[${account.label}] read-to-earn: feed not visible on Inicio")
                 primitives.backToBingHome()
-                return TaskResult.Skipped("feed not visible on Inicio")
+                return TaskResult.Failed("feed not visible on Inicio")
             }
         }
 
@@ -200,8 +177,8 @@ class BingReadToEarnRunner(
         val maxIters = 80
 
         for (iter in 0 until maxIters) {
-            if (read >= targetArticles) {
-                FarmerLog.d("[${account.label}] read-to-earn: hit target $targetArticles articles")
+            if (read >= target) {
+                FarmerLog.d("[${account.label}] read-to-earn: hit target $target articles")
                 break
             }
             if (staleRounds >= 5) {
@@ -210,20 +187,26 @@ class BingReadToEarnRunner(
             }
 
             val cards = findFeedCards()
-            val next = cards.firstOrNull { descKey(it.desc) !in visitedKeys }
+            val next = cards.firstOrNull { it.key !in visitedKeys }
 
             if (next == null) {
+                // Off the feed (article that didn't close, ad browser, launcher):
+                // scrolling there would never find a card.
+                if (cards.isEmpty() && screen() != FeedScreen.FEED && !returnToFeed()) {
+                    FarmerLog.w("[${account.label}] read-to-earn: lost the feed and couldn't get back, stop")
+                    break
+                }
                 staleRounds++
                 FarmerLog.d("[${account.label}] read-to-earn iter $iter: no new cards (stale #$staleRounds), scroll down")
                 primitives.scrollDown(0.65f); primitives.idle(500, 900)
                 continue
             }
             staleRounds = 0
-            visitedKeys += descKey(next.desc)
+            visitedKeys += next.key
 
             when {
                 next.isAd -> {
-                    FarmerLog.d("[${account.label}] skip AD: '${next.desc.take(50)}'")
+                    FarmerLog.d("[${account.label}] skip AD ${next.adSignals}: '${next.desc.take(50)}'")
                     skippedAds++
                     primitives.scrollDown(0.4f); primitives.idle(300, 500)
                 }
@@ -232,12 +215,12 @@ class BingReadToEarnRunner(
                     // the play icon disappears, so decide by motion in the image area.
                     // The title heuristic only applies when screenshots are unavailable.
                     primitives.idle(900, 1_200)
-                    var card = next
-                    if (imageVisiblePx(card) < MIN_IMAGE_PX) {
-                        // 2026-11-21 run: 3 of 10 cards had their thumbnail hidden under the
-                        // sticky header, so the motion test couldn't run. Bring the card down.
-                        primitives.scrollUp(0.25f); primitives.idle(1_000, 1_300)
-                        card = findFeedCards().firstOrNull { descKey(it.desc) == descKey(next.desc) } ?: card
+                    // The feed may still have been moving when the card was found, so
+                    // never act on those bounds: re-read them once it stands still.
+                    val card = settledCard(next.key)
+                    if (card == null) {
+                        FarmerLog.d("[${account.label}] card moved out of view before the tap: '${next.desc.take(50)}'")
+                        continue
                     }
                     val playing = looksLikePlayingVideo(card)
                     if (playing == true || (playing == null && card.isVideo)) {
@@ -246,10 +229,11 @@ class BingReadToEarnRunner(
                         primitives.scrollDown(0.4f); primitives.idle(300, 500)
                         continue
                     }
-                    FarmerLog.i("[${account.label}] read #${read + 1}/$targetArticles (attempt): '${next.desc.take(60)}'")
-                    val navigated = tapUntilOpen(card.tapTarget, card.desc)
+                    FarmerLog.i("[${account.label}] read #${read + 1}/$target (attempt): '${next.desc.take(60)}'")
+                    val navigated = tapUntilOpen(card)
                     if (!navigated) {
                         FarmerLog.w("[${account.label}] tap on '${next.desc.take(30)}' failed to open after retries — skip, not counted")
+                        returnToFeed()
                         primitives.scrollDown(0.4f); primitives.idle(300, 500)
                         continue
                     }
@@ -258,10 +242,9 @@ class BingReadToEarnRunner(
                     // Bing to credit the read. No scrolling, no pretending.
                     primitives.idle(3_000, 3_500)
                     read++
-                    FarmerLog.i("[${account.label}] read #$read/$targetArticles DONE")
+                    FarmerLog.i("[${account.label}] read #$read/$target DONE")
 
-                    primitives.host.back()
-                    primitives.idle(800, 1_300)
+                    returnToFeed()
 
                     // Scroll past the just-read card so the next iter starts
                     // on fresh viewport content.
@@ -270,45 +253,25 @@ class BingReadToEarnRunner(
             }
         }
 
-        FarmerLog.i("[${account.label}] read-to-earn: read=$read ads=$skippedAds videos=$skippedVideos target=$targetArticles")
-        // No back() here — we end on Inicio (scrolled deep), and hitting
-        // back on Inicio closes Bing. backToBingHome taps the Inicio tab,
-        // which scrolls the feed back to the top.
-        primitives.backToBingHome()
-        return if (read == 0) TaskResult.Skipped("no articles read")
+        FarmerLog.i("[${account.label}] read-to-earn: read=$read ads=$skippedAds videos=$skippedVideos target=$target")
+        if (read == 0) return TaskResult.Failed("no articles read")
+
+        // What Bing actually paid.
+        val gained = panel.gainSince(before) { it.reading }
+        FarmerLog.i("[${account.label}] read-to-earn: gained ${gained ?: '?'} (was ${before?.done}/${before?.max})")
+        return if (gained == 0) TaskResult.Failed("$read articles read but Bing paid none")
         else TaskResult.Ok(
-            pointsClaimed = read * 3,
+            pointsClaimed = gained ?: 0,
             detail = "$read articles, $skippedAds ads, $skippedVideos videos skipped",
         )
     }
 
-    private data class FeedCard(
-        val tapTarget: AutomationNode,
-        val desc: String,
-        val isAd: Boolean,
-        val isVideo: Boolean,
-    )
-
     private companion object {
-        // Title View geometry from the 2026-11-21 dump: x=60, 960 wide, 52..105 tall.
-        val TITLE_LEFT = 50..70
-        val TITLE_WIDTH = 900..1_000
-        val TITLE_HEIGHT = 40..160
-        val AD_WORD = Regex("""\b(Anuncio|Patrocinado)\b""", RegexOption.IGNORE_CASE)
         /** Share of sampled image pixels that must change between two frames to call it a playing video. */
         const val VIDEO_MOTION_MIN = 0.01
 
-        /** Minimum visible thumbnail height (px) to trust the motion test. */
-        const val MIN_IMAGE_PX = 120
-
-        /** Above this share of changed pixels in the (static) title row, the feed itself is moving. */
+        /** Above this share of changed pixels in the (static) headline, the feed itself is moving. */
         const val VIDEO_CONTROL_MAX = 0.005
-        val DURATION = Regex("""\b\d{1,2}:\d{2}\b""")
-        // 2026-11-21 dumps (25 cards): video cards expose NO badge / 'Reproducir' / extra node, and
-        // the article page is an empty WebView, so the only signal left is the word in the title.
-        // Heuristic: it also skips some plain articles that merely mention a video — cheap.
-        val VIDEO_TITLE = Regex("""\bv[ií]deos?\b""", RegexOption.IGNORE_CASE)
-        val VIDEO_PLATFORM =Regex("""\b(Dailymotion|YouTube|Vimeo|TikTok|Twitch)\b""", RegexOption.IGNORE_CASE)
     }
 
     /** One accessibility snapshot, visible non-empty nodes only. */
@@ -317,214 +280,123 @@ class BingReadToEarnRunner(
             .map { it.node }
             .filter { it.visible && it.width > 0 && it.height > 0 }
 
-    /**
-     * Y band where a title can actually be tapped: below the sticky search
-     * header and above the bottom nav. Falls back to screen fractions when
-     * either anchor isn't on screen (e.g. Inicio not scrolled yet).
-     */
-    private fun feedBand(all: List<AutomationNode>): Pair<Int, Int> {
-        val screenH = primitives.host.screenHeight
-        val search = all.firstOrNull { n ->
-            n.clickable && n.width >= 900 && n.boundsT < screenH * 0.3 &&
-                n.contentDescription?.trim().equals("Buscar", ignoreCase = true)
+    private suspend fun findFeedCards(): List<FeedCard> =
+        BingFeed.cards(snapshotVisible(), primitives.host.screenWidth, primitives.host.screenHeight)
+
+    private suspend fun screen(): FeedScreen = BingFeed.screen(snapshotVisible())
+
+    /** The card with [key] once two snapshots in a row agree on its position; null if it left the view. */
+    private suspend fun settledCard(key: String): FeedCard? {
+        var prev = findFeedCards().firstOrNull { it.key == key }
+        repeat(6) {
+            primitives.idle(250, 350)
+            val cur = findFeedCards().firstOrNull { it.key == key }
+            if (cur != null && cur.card.boundsT == prev?.card?.boundsT) return cur
+            prev = cur
         }
-        val nav = all.firstOrNull { n ->
-            n.clickable && n.boundsT > screenH * 0.8 &&
-                (n.contentDescription?.trim().equals("Cámara", ignoreCase = true) ||
-                    n.contentDescription?.trim().equals("Copilot", ignoreCase = true))
-        }
-        val top = (search?.boundsB ?: (screenH * 0.12).toInt()) + 25
-        val bot = nav?.boundsT ?: (screenH * 0.89).toInt()
-        return top to bot
+        return null
     }
+
+    private fun titlePoint(c: FeedCard): Pair<Float, Float> {
+        val y = c.title?.centerY ?: (c.card.boundsB - c.card.height * 17 / 100)
+        return c.card.centerX.toFloat() to y.toFloat()
+    }
+
+    private fun imagePoint(c: FeedCard): Pair<Float, Float> =
+        c.card.centerX.toFloat() to (c.card.boundsT + c.card.height / 3).toFloat()
 
     /**
-     * Enumerate feed cards. A card = clickable title View (see the class KDoc)
-     * fully inside the tappable band. Returned sorted top-to-bottom.
+     * Open the article: tap the headline, then the image, then the headline again,
+     * because Bing sometimes swallows a gesture. The card's position is re-read
+     * before every retry. True only when the article screen is actually up.
      */
-    private suspend fun findFeedCards(): List<FeedCard> {
-        val all = snapshotVisible()
-        val (bandTop, bandBot) = feedBand(all)
-
-        val titles = all.filter { n ->
-            n.clickable &&
-                n.className?.substringAfterLast('.') == "View" &&
-                n.boundsL in TITLE_LEFT &&
-                n.width in TITLE_WIDTH &&
-                n.height in TITLE_HEIGHT &&
-                n.text.isNullOrBlank() &&
-                !n.contentDescription.isNullOrBlank() &&
-                n.boundsT >= bandTop && n.boundsB <= bandBot
-        }.sortedBy { it.boundsT }
-
-        return titles.map { t ->
-            val desc = t.contentDescription!!.trim()
-            FeedCard(t, desc, isAdCard(t, desc, all), isVideoCard(t, desc, all))
-        }
-    }
-
-    /** Ad detection — signals listed in the class KDoc. */
-    private fun isAdCard(title: AutomationNode, desc: String, all: List<AutomationNode>): Boolean =
-        adSignals(title, desc, all).isNotEmpty()
-
-    /** Names of the ad signals that fire for this title ("word", "chip", "image"); empty = not an ad. */
-    private fun adSignals(title: AutomationNode, desc: String, all: List<AutomationNode>): List<String> = buildList {
-        if (AD_WORD.containsMatchIn(desc)) add("word")
-
-        val chipTop = title.boundsT - 20
-        val chipBot = title.boundsB + 220
-        if (all.any { n ->
-                n !== title && n.boundsT in chipTop..chipBot &&
-                    (n.text?.trim().equals("Patrocinado", ignoreCase = true) ||
-                        n.contentDescription?.trim().equals("Patrocinado", ignoreCase = true) ||
-                        n.contentDescription?.contains("Selección de anuncio", ignoreCase = true) == true)
+    private suspend fun tapUntilOpen(card: FeedCard): Boolean {
+        var current = card
+        for ((attempt, label) in listOf("title", "image", "title").withIndex()) {
+            if (attempt > 0) current = settledCard(card.key) ?: return false
+            val (x, y) = if (label == "image") imagePoint(current) else titlePoint(current)
+            FarmerLog.d("  tap try #${attempt + 1} '$label' ($x, $y) for '${card.desc.take(30)}'")
+            primitives.host.tapCoord(x, y)
+            when (waitArticle(5_000L)) {
+                FeedScreen.ARTICLE -> return true
+                FeedScreen.FEED -> FarmerLog.d("  tap '$label' didn't navigate (still on feed) — retry")
+                FeedScreen.UNKNOWN -> {
+                    FarmerLog.w("  tap '$label' left the feed for an unknown screen")
+                    return false
+                }
             }
-        ) add("chip")
-
-        if (all.any { n ->
-                n.viewId?.substringAfterLast('/')?.startsWith("nativead") == true &&
-                    n.boundsB in (title.boundsT - 100)..(title.boundsT + 30)
-            }
-        ) add("image")
-    }
-
-    /**
-     * Video detection — UNVERIFIED, there was no video card in the dump. Looks
-     * at the title desc and at the card's image area (up to 780 px above the
-     * title) for 'Reproducir' / a platform name / a small mm:ss badge.
-     */
-    private fun isVideoCard(title: AutomationNode, desc: String, all: List<AutomationNode>): Boolean {
-        if (desc.contains("Reproducir", ignoreCase = true)) return true
-        if (VIDEO_PLATFORM.containsMatchIn(desc) || VIDEO_TITLE.containsMatchIn(desc)) return true
-
-        val areaTop = title.boundsB - 780
-        val areaBot = title.boundsB + 120
-        return all.any { n ->
-            n !== title && n.boundsT in areaTop..areaBot &&
-                n.boundsL >= title.boundsL - 20 && n.boundsR <= title.boundsR + 20 &&
-                (n.contentDescription?.contains("Reproducir vídeo", ignoreCase = true) == true ||
-                    (n.width < 400 && DURATION.containsMatchIn(n.text ?: "")))
-        }
-    }
-
-    /**
-     * Normalize a card's desc to a stable dedup key. Bing renders the
-     * desc differently across scroll passes for the same article:
-     *   - with source:  "20 Ferraris que nunca se fabricaron. Classic & Sports Car"
-     *   - without source: "20 Ferraris que nunca se fabricaron"
-     * take(50) on both diverges, so we extract the TITLE head (everything
-     * before the first ". " — source / suffix is always after) and
-     * normalize case + length. This collapses both variants to one key.
-     * If the head is too short (<15 chars), fall back to the full desc
-     * truncated to 50 chars so we never dedup unrelated articles together.
-     */
-    private fun descKey(desc: String): String {
-        val trimmed = desc.trim()
-        val head = trimmed.split(". ").firstOrNull()?.trim().orEmpty()
-        val base = if (head.length >= 15) head else trimmed
-        return base.take(40).lowercase()
-    }
-
-    /**
-     * Try to open the article. Primary tap on wrapper center; on failure,
-     * retry at image-area center (wrapper top + ~250 px) which is the
-     * canonical news-card touch region; on second failure, retry at title
-     * area (wrapper bottom - ~80 px). Each retry waits up to 3.5 s for
-     * navigation off the feed. Returns true when navigated, false after
-     * all three attempts.
-     *
-     * Operator report: "a veces no tappea bien el articulo y no lo abre"
-     * — accessibility gestures occasionally get swallowed and the
-     * navigation never happens. Retries at different Y offsets land on
-     * different touch zones inside the card and recover most misses.
-     */
-    private suspend fun tapUntilOpen(target: AutomationNode, desc: String): Boolean {
-        val cx = target.centerX.toFloat()
-        val offsets = listOf(
-            "center" to target.centerY.toFloat(),
-            "image"  to (target.boundsT + 250).toFloat().coerceAtMost(target.boundsB - 20f),
-            "title"  to (target.boundsB - 80).toFloat().coerceAtLeast(target.boundsT + 20f),
-        )
-        for ((label, cy) in offsets) {
-            FarmerLog.d("  tap try='$label' ($cx, $cy) for '${desc.take(30)}'")
-            primitives.host.tapCoord(cx, cy)
-            if (waitArticleOpen(timeoutMs = 3_500L)) {
-                FarmerLog.d("  tap OK on '$label'")
-                return true
-            }
-            // Run of 2026-11-21: 7 of 10 first taps timed out and the second one
-            // "worked" ~1 s later. Either the first tap was swallowed (scroll
-            // inertia) or the article just opened late. Re-check before tapping
-            // again so a late open doesn't get a second tap inside the article,
-            // and log which case it was.
-            primitives.idle(1_200, 1_500)
-            if (!onFeed()) {
-                FarmerLog.d("  tap '$label' opened LATE (article up only after the extra wait)")
-                return true
-            }
-            FarmerLog.d("  tap '$label' didn't navigate (still on feed after the extra wait) — retry")
         }
         return false
     }
 
     /**
-     * Poll until the feed-card signature disappears from the current view,
-     * meaning we've navigated off the feed into an article. Returns true
-     * when navigated, false on timeout. 300 ms poll interval keeps the
-     * cost low.
+     * Poll until an article is up, or [timeoutMs]. Returns the last screen seen:
+     * an empty tree is UNKNOWN, never "opened" (it shows up mid-transition).
      */
-    private suspend fun waitArticleOpen(timeoutMs: Long = 5_000L): Boolean {
+    private suspend fun waitArticle(timeoutMs: Long): FeedScreen {
         val deadline = System.currentTimeMillis() + timeoutMs
-        // Minimum settle time — the gesture needs at least a frame.
         primitives.idle(600, 900)
-        while (System.currentTimeMillis() < deadline) {
-            if (!onFeed()) return true
+        var last = screen()
+        while (last != FeedScreen.ARTICLE && System.currentTimeMillis() < deadline) {
             primitives.idle(300, 450)
+            last = screen()
         }
-        return false
+        return last
     }
 
     /**
-     * Motion test for an auto-playing feed video. Compares the card's image area
-     * (≈ title.top-520 .. title.top-70, the thumbnail sits ~45 px above the title)
-     * between screenshots ~0.5 s apart, twice. Still images change 0.00 % of the
-     * sampled pixels; playing videos 6–96 % (2026-11-21 captures). The title row
-     * is a control: if it changes too, the feed is still scrolling and that pair
-     * is ignored.
+     * Back to the feed. BACK is only pressed while an article is confirmed on
+     * screen: pressed on Inicio it closes Bing. Anything else goes through
+     * [BingPrimitives.backToBingHome], which relaunches Bing if needed.
+     */
+    private suspend fun returnToFeed(): Boolean {
+        repeat(4) {
+            when (screen()) {
+                FeedScreen.FEED -> return true
+                FeedScreen.ARTICLE -> { primitives.host.back(); primitives.idle(800, 1_300) }
+                FeedScreen.UNKNOWN -> primitives.idle(600, 900)
+            }
+        }
+        if (screen() == FeedScreen.FEED) return true
+        FarmerLog.w("  not back on the feed — going through Inicio")
+        primitives.backToBingHome()
+        primitives.idle(600, 900)
+        return screen() == FeedScreen.FEED
+    }
+
+    /**
+     * Motion test for an auto-playing feed video. Compares the card's image between
+     * screenshots ~0.5 s apart. Still images change 0.00 % of the sampled pixels;
+     * playing videos 6–96 % (2026-11-21 captures). The headline is a control: if it
+     * changes too, the feed is still scrolling and that pair is ignored.
      *
      * Returns true = playing video, false = static, null = can't tell (no screenshot
-     * support/capability, image area mostly under the sticky header, or still scrolling).
+     * support/capability, or still scrolling).
      */
-    /** Pixels of the card's thumbnail area (title.top-520 .. title.top-70) not hidden under the sticky header. */
-    private suspend fun imageVisiblePx(card: FeedCard): Int {
-        val t = card.tapTarget
-        val (bandTop, _) = feedBand(snapshotVisible())
-        return (t.boundsT - 70) - maxOf(t.boundsT - 520, bandTop)
-    }
-
     private suspend fun looksLikePlayingVideo(card: FeedCard): Boolean? {
-        val t = card.tapTarget
-        val (bandTop, _) = feedBand(snapshotVisible())
-        val imgTop = maxOf(t.boundsT - 520, bandTop)
-        val imgBot = t.boundsT - 70
-        if (imgBot - imgTop < MIN_IMAGE_PX) {
-            FarmerLog.d("  videoCheck: only ${imgBot - imgTop} px of the image area is visible — unknown")
-            return null
-        }
+        val c = card.card
+        // Image: 920x445 starting 30 px into a 980 px wide card.
+        val left = c.boundsL + c.width * 4 / 100
+        val right = c.boundsR - c.width * 4 / 100
+        val imgTop = c.boundsT + c.width * 4 / 100
+        val imgBot = c.boundsT + c.width * 47 / 100
+        val ctrlTop = card.title?.boundsT ?: (c.boundsB - c.height * 24 / 100)
+        val ctrlBot = card.title?.boundsB ?: (c.boundsB - c.height * 10 / 100)
+
         var prev = primitives.host.captureScreen() ?: run {
             FarmerLog.w("  videoCheck: no screenshot (API < 30, capability missing or refused) — using title heuristic")
             return null
         }
-        // Two clean pairs (title row still) decide "static". A pair where the title row
-        // moved means the feed is still scrolling (run 7, card #9: 10.8 % / 5.4 %), so
-        // keep comparing — up to 4 pairs — instead of giving up with "unknown".
+        // Two clean pairs (headline still) decide "static". A pair where the headline
+        // moved means the feed is still scrolling, so keep comparing — up to 4 pairs —
+        // instead of giving up with "unknown".
         var stablePairs = 0
         repeat(4) {
             primitives.idle(500, 600)
             val cur = primitives.host.captureScreen() ?: return null
-            val img = FrameMotion.changedFraction(prev, cur, 90, imgTop, 990, imgBot) ?: return null
-            val ctrl = FrameMotion.changedFraction(prev, cur, 60, t.boundsT, 1_020, t.boundsB) ?: 0.0
-            FarmerLog.d("  videoCheck: image changed ${"%.1f".format(img * 100)}%, title row ${"%.1f".format(ctrl * 100)}%")
+            val img = FrameMotion.changedFraction(prev, cur, left, imgTop, right, imgBot) ?: return null
+            val ctrl = FrameMotion.changedFraction(prev, cur, left, ctrlTop, right, ctrlBot) ?: 0.0
+            FarmerLog.d("  videoCheck: image changed ${"%.1f".format(img * 100)}%, headline ${"%.1f".format(ctrl * 100)}%")
             if (ctrl <= VIDEO_CONTROL_MAX) {
                 if (img >= VIDEO_MOTION_MIN) return true
                 if (++stablePairs >= 2) return false
@@ -533,15 +405,4 @@ class BingReadToEarnRunner(
         }
         return if (stablePairs >= 1) false else null
     }
-
-    /**
-     * True while the Inicio search bar (clickable 'Buscar' Button, 900+ wide)
-     * is on screen. ASSUMPTION, not yet seen in a dump: an opened article does
-     * not show it — the R2E/ARTICLE dump confirms or refutes this.
-     */
-    private suspend fun onFeed(): Boolean =
-        snapshotVisible().any { n ->
-            n.clickable && n.width >= 900 &&
-                n.contentDescription?.trim().equals("Buscar", ignoreCase = true)
-        }
 }

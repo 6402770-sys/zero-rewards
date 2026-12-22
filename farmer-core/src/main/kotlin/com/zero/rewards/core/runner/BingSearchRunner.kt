@@ -3,6 +3,7 @@ package com.zero.rewards.core.runner
 import com.zero.rewards.core.account.Account
 import com.zero.rewards.core.automation.BingPackage
 import com.zero.rewards.core.automation.BingPrimitives
+import com.zero.rewards.core.automation.Label
 import com.zero.rewards.core.log.FarmerLog
 import com.zero.rewards.core.search.TermPool
 import kotlinx.coroutines.delay
@@ -32,7 +33,11 @@ class BingSearchRunner(
         if (!primitives.ensureBingForeground()) {
             return TaskResult.Failed("Bing app did not foreground")
         }
-        primitives.idle(1_500, 3_000)
+        val panel = BingRewardsPanel(primitives)
+        val hub = panel.openHub()
+        if (hub?.searchFinished == true) return TaskResult.Skipped("search points already complete")
+        val before = hub?.search
+
         // Make sure we start at the Bing home screen, not on a leftover
         // Cuentas / Rewards / results page from a previous phase.
         primitives.backToBingHome(maxBacks = 5)
@@ -49,25 +54,21 @@ class BingSearchRunner(
             if (performOne(term)) done++ else FarmerLog.w("[${account.label}] search miss: $term")
             primitives.idle(minMs, maxMs)
         }
-        return if (done == 0) TaskResult.Failed("no searches landed")
-        else TaskResult.Ok(pointsClaimed = done * 2, detail = "$done/${terms.size} searches")
+        if (done == 0) return TaskResult.Failed("no searches landed")
+
+        // What Bing actually paid, not an estimate per search.
+        val gained = panel.gainSince(before) { it.search }
+        FarmerLog.i("[${account.label}] search: $done/${terms.size} landed, gained ${gained ?: '?'} (was ${before?.done}/${before?.max})")
+        return if (gained == 0) TaskResult.Failed("$done searches landed but Bing paid none")
+        else TaskResult.Ok(pointsClaimed = gained ?: 0, detail = "$done/${terms.size} searches")
     }
 
     private suspend fun performOne(term: String): Boolean {
         // Step 1: locate the search bar or a search-icon entry point.
-        var bar = primitives.findByAnyHint(BingPackage.SEARCH_HINTS, 4_000L)
+        var bar = primitives.findByText(Label.SEARCH_BAR, 4_000L)
         if (bar == null) {
             primitives.scrollUp(0.9f); primitives.idle(600, 1_200)
-            bar = primitives.findByAnyHint(BingPackage.SEARCH_HINTS, 3_000L)
-        }
-        // Also try common search-icon contentDescriptions used on home screens
-        if (bar == null) {
-            bar = primitives.host.findByContentDesc("Buscar en Bing", 1_500L)
-                ?: primitives.host.findByContentDesc("Search Bing", 1_000L)
-                ?: primitives.host.findByContentDesc("Barra de búsqueda", 1_000L)
-                ?: primitives.host.findByContentDesc("Search bar", 1_000L)
-                ?: primitives.host.findByContentDesc("Search", 1_000L)
-                ?: primitives.host.findByContentDesc("Buscar", 1_000L)
+            bar = primitives.findByText(Label.SEARCH_BAR, 3_000L)
         }
         if (bar == null) {
             FarmerLog.w("search: bar not found — dumping Bing home tree:")
@@ -130,10 +131,7 @@ class BingSearchRunner(
     /** Try various physical submit buttons (icon buttons, menu entries). */
     private suspend fun trySubmitByUi(term: String): Boolean {
         // Magnifying-glass icon button near the editor
-        val submit = primitives.host.findByContentDesc("Buscar", 1_000L)
-            ?: primitives.host.findByContentDesc("Search", 1_000L)
-            ?: primitives.host.findByContentDesc("Ir", 500L)
-            ?: primitives.host.findByContentDesc("Go", 500L)
+        val submit = primitives.findByDesc(Label.SEARCH_SUBMIT, 1_500L)
         if (submit != null) {
             primitives.host.tap(submit); return true
         }

@@ -47,26 +47,43 @@ class BingPrimitives(val host: AutomationHost) {
         return false
     }
 
-    /** Find the first node matching any of the [hints] (text or contentDesc). */
+    /**
+     * Find the first node matching any of the [hints] (text, contentDesc or
+     * placeholder), in hint order. Every poll checks all the hints against ONE
+     * snapshot, so a miss costs [timeoutMs] in total and not per hint.
+     */
     suspend fun findByAnyHint(hints: List<String>, timeoutMs: Long = 6_000L): AutomationNode? {
-        val perHint = (timeoutMs / hints.size).coerceAtLeast(400L)
-        for (h in hints) {
-            val n = host.findByText(h, perHint)
-            if (n != null) return n
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (true) {
+            val nodes = snapshotNodes()
+            // Re-query the winner: snapshot nodes can't be tapped by handle.
+            hints.firstOrNull { h -> nodes.any { it.mentions(h) } }
+                ?.let { h -> host.findAllByText(h).firstOrNull()?.let { return it } }
+            if (System.currentTimeMillis() >= deadline) return null
+            delay(250)
         }
-        return null
     }
 
-    /** Find all nodes matching any of the [hints]. */
-    suspend fun findAllByAnyHint(hints: List<String>): List<AutomationNode> {
-        val out = mutableListOf<AutomationNode>()
-        val seen = mutableSetOf<Long>()
-        for (h in hints) {
-            for (n in host.findAllByText(h)) {
-                if (seen.add(n.handle)) out += n
-            }
+    private suspend fun snapshotNodes(): List<AutomationNode> = host.snapshotTree(40).map { it.node }
+
+    private fun AutomationNode.mentions(s: String): Boolean =
+        text?.contains(s, ignoreCase = true) == true ||
+            contentDescription?.contains(s, ignoreCase = true) == true ||
+            hintText?.contains(s, ignoreCase = true) == true
+
+    /** First node whose text, contentDesc or placeholder contains a value of [label], in its order. */
+    suspend fun findByText(label: Label, timeoutMs: Long): AutomationNode? = findByAnyHint(label.all, timeoutMs)
+
+    /** Same as [findByText], looking only at the contentDesc. */
+    suspend fun findByDesc(label: Label, timeoutMs: Long): AutomationNode? {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (true) {
+            val descs = snapshotNodes().mapNotNull { it.contentDescription }
+            label.all.firstOrNull { h -> descs.any { it.contains(h, ignoreCase = true) } }
+                ?.let { h -> host.findByContentDesc(h, 100L)?.let { return it } }
+            if (System.currentTimeMillis() >= deadline) return null
+            delay(250)
         }
-        return out
     }
 
     /** Jittered sleep. */
@@ -188,39 +205,23 @@ class BingPrimitives(val host: AutomationHost) {
     }
 
     private suspend fun findInicioTab(): com.zero.rewards.core.automation.AutomationNode? {
-        return host.findByContentDesc("Inicio", 1_000L)
-            ?: host.findByContentDesc("Home", 800L)
-            ?: host.findByText("Inicio", 600L)
-            ?: host.findByText("Home", 600L)
+        return findByDesc(Label.HOME_TAB, 1_500L) ?: findByText(Label.HOME_TAB, 600L)
     }
 
     /**
      * True when we're on Bing HOME specifically — not a sub-screen that
-     * happens to show the bottom nav. Keeps per-call cost low (<2s) with
-     * short per-check timeouts; this is polled from waitBingHome up to
-     * dozens of times.
+     * happens to show the bottom nav. Reads a single snapshot.
      */
     suspend fun looksLikeBingHome(): Boolean {
         if (host.currentPackage() != BingPackage.PACKAGE) return false
-        // Fast positive: the home search placeholder — only visible on home.
-        if (host.findByText("Pregunta cualquier cosa", 300L) != null) return true
-        if (host.findByText("Ask anything", 200L) != null) return true
-        // Strong negatives: browser-chrome navigation icons appear on any
-        // sub-screen (search results page swaps the bottom nav to show
-        // Atrás/Reenviar instead of Cámara/Aplicaciones). Home has neither.
-        if (host.findByContentDesc("Atrás", 150L) != null) return false
-        if (host.findByContentDesc("Reenviar", 150L) != null) return false
-        // Specific sub-screen text markers.
-        if (host.findByText("Sesión iniciada como", 150L) != null) return false
-        if (host.findByText("Cambiar a otra cuenta", 150L) != null) return false
-        if (host.findByText("CONJUNTO DIARIO", 150L) != null) return false
-        if (host.findByText("Intervalos diarios", 150L) != null) return false
-        if (host.findByText("Puntos de hoy", 150L) != null) return false
-        if (host.findByText("Cuentas", 150L) != null) return false
-        // Fallback: bottom-nav Inicio visible with no sub-screen marker.
-        val inicio = host.findByContentDesc("Inicio", 250L)
-            ?: host.findByContentDesc("Home", 250L)
-        return inicio != null
+        val nodes = snapshotNodes()
+        // Bing 34.7+: the home root has its own id at any scroll position.
+        if (nodes.any { it.viewId?.substringAfterLast('/') in Label.HOME_ROOT_ID }) return true
+        // Older builds: the search placeholder only exists on home…
+        if (Label.HOME_ONLY.all.any { h -> nodes.any { it.mentions(h) } }) return true
+        // …and otherwise home is "bottom nav visible, no sub-screen marker".
+        if (Label.NOT_HOME.all.any { h -> nodes.any { it.mentions(h) } }) return false
+        return nodes.any { it.contentDescription in Label.HOME_TAB }
     }
 
     /** Diagnostic dump. */

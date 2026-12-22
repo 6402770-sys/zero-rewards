@@ -2,6 +2,7 @@ package com.zero.rewards.core.runner
 
 import com.zero.rewards.core.automation.AutomationNode
 import com.zero.rewards.core.automation.BingPackage
+import com.zero.rewards.core.automation.Label
 import com.zero.rewards.core.automation.BingPrimitives
 import com.zero.rewards.core.log.FarmerLog
 
@@ -209,17 +210,12 @@ class BingAccountSwitcher(private val primitives: BingPrimitives) {
         }
 
         // Path 4: Configuración → Cuentas.
-        val config = primitives.host.findByText("Configuración", 500L)
-            ?: primitives.host.findByText("Settings", 300L)
+        val config = primitives.findByText(Label.SETTINGS, 700L)
         if (config != null) {
             FarmerLog.d("switcher path 4: Configuración ${config.describe()}")
             primitives.host.tap(config); primitives.idle(900, 1_600)
             val accEntry = primitives.scrollUntil(maxScrolls = 6, fraction = 0.5f) {
-                primitives.host.findByText("Cuentas", 400L)
-                    ?: primitives.host.findByText("Accounts", 300L)
-                    ?: primitives.host.findByText("Cuenta de Microsoft", 300L)
-                    ?: primitives.host.findByText("Microsoft account", 300L)
-                    ?: primitives.host.findByText("Administrar cuentas", 300L)
+                primitives.findByText(Label.SETTINGS_ACCOUNTS, 500L)
             }
             if (accEntry != null) {
                 primitives.host.tap(accEntry); primitives.idle(900, 1_600)
@@ -252,24 +248,13 @@ class BingAccountSwitcher(private val primitives: BingPrimitives) {
         // Step 2: tap the commit button that appears at bottom-right after
         // selecting a row. Labels vary by build; "Cambiar ahora" is the
         // current one, "Cambiar cuenta" / "Switch account" / etc. covered too.
-        val confirmLabels = listOf(
-            "Cambiar ahora", "Switch now", "Change now",
-            "Cambiar cuenta", "Switch account",
-            "Continuar", "Continue",
-            "Confirmar", "Confirm",
-            "Aceptar", "Accept",
-            "Sí", "Yes",
-        )
         var committed = false
-        for (label in confirmLabels) {
-            val btn = primitives.host.findByText(label, 400L)
-            if (btn != null && btn.visible) {
-                FarmerLog.d("switcher: commit tapCoord '$label' ${btn.describe()}")
-                primitives.host.tapCoord(btn.centerX.toFloat(), btn.centerY.toFloat())
-                primitives.idle(1_500, 2_500)
-                committed = true
-                break
-            }
+        val button = primitives.findByText(Label.SWITCH_CONFIRM, 2_000L)
+        if (button != null && button.visible) {
+            FarmerLog.d("switcher: commit tapCoord ${button.describe()}")
+            primitives.host.tapCoord(button.centerX.toFloat(), button.centerY.toFloat())
+            primitives.idle(1_500, 2_500)
+            committed = true
         }
         if (!committed) {
             FarmerLog.w("switcher: no commit button found — switch may be instant")
@@ -280,11 +265,14 @@ class BingAccountSwitcher(private val primitives: BingPrimitives) {
         // Bing shows AFTER the commit is not. Trace it until it is.
         if (StructureDumpMode.POST_COMMIT_TRACE) traceAfterCommit(committed)
 
-        if (stillOnCuentasScreen()) {
-            FarmerLog.w("switcher: Cuentas screen still visible after commit. dump:")
-            dumpCuentasScreen(row)
+        // Bing leaves this screen once it accepts the switch; it can take a few seconds.
+        repeat(8) {
+            if (!stillOnCuentasScreen()) return true
+            primitives.idle(700, 1_000)
         }
-        return true
+        FarmerLog.w("switcher: Cuentas screen still visible after commit. dump:")
+        dumpCuentasScreen(row)
+        return false
     }
 
     /**
@@ -305,14 +293,11 @@ class BingAccountSwitcher(private val primitives: BingPrimitives) {
 
     /** True when a "seleccionado" marker appears somewhere on screen. */
     private suspend fun wasRowSelected(): Boolean {
-        return primitives.host.findByContentDesc("seleccionado", 400L) != null ||
-            primitives.host.findByContentDesc("selected", 300L) != null
+        return primitives.findByDesc(Label.ROW_SELECTED, 600L) != null
     }
 
     private suspend fun stillOnCuentasScreen(): Boolean {
-        return primitives.host.findByText("Sesión iniciada como", 600L) != null ||
-            primitives.host.findByText("Cambiar a otra cuenta", 400L) != null ||
-            primitives.host.findByText("Quitar cuenta", 400L) != null
+        return primitives.findByText(Label.ACCOUNT_LIST_SCREEN, 600L) != null
     }
 
     /**
@@ -394,9 +379,7 @@ class BingAccountSwitcher(private val primitives: BingPrimitives) {
      */
     private suspend fun findReenviarIcon(): AutomationNode? {
         val top = (primitives.host.screenHeight * 0.4).toInt()
-        val n = primitives.host.findByContentDesc("Reenviar", 500L)
-            ?: primitives.host.findByContentDesc("Switch account", 300L)
-            ?: primitives.host.findByContentDesc("Cambiar cuenta", 300L)
+        val n = primitives.findByDesc(Label.SWITCH_ICON, 1_000L)
         return n?.takeIf { it.visible && it.boundsT < top }
     }
 
@@ -457,11 +440,7 @@ class BingAccountSwitcher(private val primitives: BingPrimitives) {
     private suspend fun findPerfilButton(): AutomationNode? {
         val screenH = primitives.host.screenHeight
         val screenW = primitives.host.screenWidth
-        return pickHeaderNode("Perfil", screenH, screenW)
-            ?: pickHeaderNode("Profile", screenH, screenW)
-            ?: pickHeaderNode("Cuenta", screenH, screenW)
-            ?: pickHeaderNode("Account", screenH, screenW)
-            ?: pickHeaderNode("Avatar", screenH, screenW)
+        return Label.PROFILE_BUTTON.all.firstNotNullOfOrNull { pickHeaderNode(it, screenH, screenW) }
     }
 
     private suspend fun pickHeaderNode(desc: String, screenH: Int, screenW: Int): AutomationNode? {
@@ -473,14 +452,7 @@ class BingAccountSwitcher(private val primitives: BingPrimitives) {
     }
 
     private suspend fun findSwitcherLink(): AutomationNode? {
-        return primitives.host.findByText("Administrar cuentas", 1_200L)
-            ?: primitives.host.findByText("Manage accounts", 600L)
-            ?: primitives.host.findByText("Cambiar cuenta", 600L)
-            ?: primitives.host.findByText("Switch account", 600L)
-            ?: primitives.host.findByText("Switch to another account", 600L)
-            ?: primitives.host.findByText("Cambiar a otra cuenta", 600L)
-            ?: primitives.host.findByText("Cuentas", 600L)
-            ?: primitives.host.findByText("Accounts", 600L)
+        return primitives.findByText(Label.SWITCH_LINK, 2_000L)
     }
 
     /**
@@ -490,10 +462,7 @@ class BingAccountSwitcher(private val primitives: BingPrimitives) {
      * ended up on a dialog / splash).
      */
     private suspend fun tapInicioOnce() {
-        val inicio = primitives.host.findByContentDesc("Inicio", 1_000L)
-            ?: primitives.host.findByContentDesc("Home", 500L)
-            ?: primitives.host.findByText("Inicio", 400L)
-            ?: primitives.host.findByText("Home", 300L)
+        val inicio = primitives.findByDesc(Label.HOME_TAB, 1_500L) ?: primitives.findByText(Label.HOME_TAB, 600L)
         if (inicio != null && inicio.visible) {
             FarmerLog.d("switcher: tap Inicio ${inicio.describe()}")
             primitives.host.tap(inicio)

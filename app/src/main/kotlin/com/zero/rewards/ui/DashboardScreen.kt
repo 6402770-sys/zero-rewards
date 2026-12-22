@@ -204,8 +204,11 @@ fun DashboardScreen(
             itemsIndexed(accounts, key = { _, account -> account.id }) { index, account ->
                 val isRunning = runningId == account.id
                 val anyRunning = runningId != null
+                val lastRuns by remember(account.id) { container.db.runDao().observeRecent(account.id, 1) }
+                    .collectAsState(initial = emptyList())
                 AccountCard(
                     account = account,
+                    problem = lastRuns.firstOrNull()?.errorMessage,
                     isRunning = isRunning,
                     anyRunning = anyRunning,
                     onRunNow = {
@@ -439,6 +442,8 @@ private fun EmptyState(modifier: Modifier = Modifier) {
 @Composable
 private fun AccountCard(
     account: Account,
+    /** What didn't work in the last run, or null. */
+    problem: String?,
     isRunning: Boolean,
     anyRunning: Boolean,
     onRunNow: () -> Unit,
@@ -501,6 +506,14 @@ private fun AccountCard(
                         color = extras.muted,
                     )
                 }
+            }
+            if (problem != null && !isRunning) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Didn't work last time: $problem",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = extras.warning,
+                )
             }
 
             Spacer(Modifier.height(16.dp))

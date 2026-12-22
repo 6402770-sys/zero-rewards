@@ -1,0 +1,4 @@
+{
+  "_help": "Words and ids that Zero Rewards also looks for in Bing, on top of the built-in ones. Phones download this file from the main branch before each run. Keys are the names in farmer-core/.../automation/Label.kt, in lowercase. Example: \"add\": { \"more_activities_title\": [\"Otras actividades\"] }",
+  "add": {}
+}
