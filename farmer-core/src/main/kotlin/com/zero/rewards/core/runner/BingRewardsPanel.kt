@@ -32,19 +32,22 @@ class BingRewardsPanel(private val primitives: BingPrimitives) {
     /**
      * Points earned in one activity since [before]. The hub opens with the old counter
      * and refreshes it a few seconds later, so this waits for the activity to finish and
-     * only settles for less after [timeoutMs]. Null when it can't be read.
+     * only settles for less after [timeoutMs]. With [enough], that many points will do.
+     * Null when it can't be read.
      */
     internal suspend fun gainSince(
         before: HubProgress?,
         timeoutMs: Long = 10_000L,
+        enough: Int? = null,
         now: (HubState) -> HubProgress?,
     ): Int? {
         if (before == null || openHub() == null) return null
         val deadline = System.currentTimeMillis() + timeoutMs
+        val expected = enough ?: (before.max - before.done)
         var gain: Int? = null
         while (true) {
             readHub()?.let { hub -> hub.gainSince(before, now(hub))?.let { gain = it } }
-            if (gain == before.max - before.done || System.currentTimeMillis() >= deadline) return gain
+            if ((gain ?: -1) >= expected || System.currentTimeMillis() >= deadline) return gain
             primitives.idle(500, 800)
         }
     }

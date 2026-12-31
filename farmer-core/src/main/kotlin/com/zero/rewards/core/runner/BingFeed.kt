@@ -42,6 +42,9 @@ internal enum class FeedScreen { FEED, ARTICLE, UNKNOWN }
  *   - Inside: image 920x445 at the top, source row, headline TextView (x=110).
  *   - Articles have a clickable 120x120 'Más' in the top-right corner. Ads don't;
  *     they have an 'Anuncio' chip and a 'Privacidad de los anuncios' button.
+ *   - Videos (2026-12-31 dump) add ". Reproducir vídeo" to the desc, a 120x120 node with
+ *     that same desc over the image, and the length ("0:11") in a TextView. They may
+ *     autoplay or just sit there, so a still image doesn't rule a video out.
  *   - Cards cut by the top edge or running under the bottom nav (y=2199) report
  *     clipped or covered bounds, so only fully visible ones are returned.
  *   - Inicio's root has the test tag `compose_home_root` at any scroll position.
@@ -49,9 +52,8 @@ internal enum class FeedScreen { FEED, ARTICLE, UNKNOWN }
  *     'Atrás' button.
  */
 internal object BingFeed {
-    // No video card has shown a distinctive node so far; the runner decides by motion
-    // and only falls back to these when screenshots are unavailable.
-    private val DURATION = Regex("""^\d{1,2}:\d{2}$""")
+    /** Length badge of a video: "0:11", "1:02:33". */
+    private val DURATION = Regex("""^(\d{1,2}:)?\d{1,2}:\d{2}$""")
 
     fun screen(nodes: List<AutomationNode>): FeedScreen = when {
         nodes.any { it.viewId?.substringAfterLast('/') in Label.HOME_ROOT_ID } -> FeedScreen.FEED
@@ -109,7 +111,9 @@ internal object BingFeed {
 
     private fun isVideo(desc: String, inside: List<AutomationNode>): Boolean {
         val words = Label.VIDEO_WORD.all.joinToString("|") { Regex.escape(it) }
-        return Regex("\\b($words)\\b", RegexOption.IGNORE_CASE).containsMatchIn(desc) ||
-            inside.any { DURATION.matches(it.text?.trim().orEmpty()) }
+        val word = Regex("\\b($words)\\b", RegexOption.IGNORE_CASE)
+        return word.containsMatchIn(desc) || inside.any {
+            word.containsMatchIn(it.contentDescription.orEmpty()) || DURATION.matches(it.text?.trim().orEmpty())
+        }
     }
 }

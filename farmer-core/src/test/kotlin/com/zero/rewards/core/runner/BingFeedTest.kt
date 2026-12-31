@@ -46,6 +46,19 @@ class BingFeedTest {
         node(110, y + 585, 860, 53, text = "Hacé tu guita ahora con 100 giros gratis"),
     )
 
+    /** Copied from the 2026-12-31 dump: a video that was NOT autoplaying. */
+    private fun video(y: Int, descTail: String = ". Reproducir vídeo", icon: String? = "Reproducir vídeo", length: String? = "0:11") = listOf(
+        node(50, y, 980, 778, click = true),
+        node(50, y, 980, 778, desc = "Postre de chocolate saludable listo en minutos. Dip House, · 2m$descTail"),
+        node(80, y + 30, 920, 445, desc = "Postre de chocolate saludable listo en minutos"),
+        node(480, y + 193, 120, 120, desc = icon),
+        node(115, y + 390, 64, 60, text = length),
+        node(845, y + 50, 120, 120, click = true),
+        node(845, y + 50, 120, 120, desc = "Más"),
+        node(160, y + 505, 810, 60, text = "Dip House · 2m"),
+        node(110, y + 585, 860, 118, text = "Postre de chocolate saludable listo en minutos"),
+    )
+
     private fun cards(nodes: List<AutomationNode>) = BingFeed.cards(nodes, 1080, 2340)
 
     @Test fun `finds articles and flags the ad between them`() {
@@ -59,6 +72,20 @@ class BingFeedTest {
     @Test fun `ignores cards cut by the top edge or covered by the bottom nav`() {
         val cutTop = listOf(node(50, 0, 980, 726, click = true), node(50, 0, 980, 726, desc = "Título cortado. A24.com"))
         assertTrue(cards(chrome + cutTop + article(1564, "Queda debajo de la barra", 776)).isEmpty())
+    }
+
+    @Test fun `a still video card is a video and the article below it is not`() {
+        val found = cards(chrome + video(337) + article(1145, "Echar vinagre a las papas fritas: para qué sirve"))
+        assertEquals(listOf(true, false), found.map { it.isVideo })
+        assertFalse(found[0].isAd)
+    }
+
+    @Test fun `any one of the video marks is enough`() {
+        assertTrue(cards(chrome + video(337, icon = null, length = null)).single().isVideo)
+        assertTrue(cards(chrome + video(337, descTail = "", length = null)).single().isVideo)
+        assertTrue(cards(chrome + video(337, descTail = "", icon = null)).single().isVideo)
+        assertTrue(cards(chrome + video(337, descTail = "", icon = null, length = "1:02:33")).single().isVideo)
+        assertFalse(cards(chrome + video(337, descTail = "", icon = null, length = null)).single().isVideo)
     }
 
     @Test fun `news about ads is not an ad`() {

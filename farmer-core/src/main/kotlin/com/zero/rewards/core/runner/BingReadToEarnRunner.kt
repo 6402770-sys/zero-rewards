@@ -19,8 +19,9 @@ import com.zero.rewards.core.log.FarmerLog
  *
  * Cap: 10 articles × 3 pts = 30 pts per day (Microsoft Rewards daily cap).
  *
- * The feed structure and the ad / video signals live in [BingFeed]. A video is
- * recognised by motion in the card's image ([looksLikePlayingVideo]).
+ * The feed structure and the ad / video signals live in [BingFeed]. A card marked as a
+ * video is always skipped; motion in the image ([looksLikePlayingVideo]) only catches
+ * the ones that aren't marked.
  */
 class BingReadToEarnRunner(
     private val primitives: BingPrimitives,
@@ -140,7 +141,7 @@ class BingReadToEarnRunner(
         val hub = panel.openHub()
         if (hub?.readingFinished == true) return TaskResult.Skipped("reading points already complete")
         val before = hub?.reading
-        val target = before?.let { minOf(targetArticles, (it.max - it.done + 2) / 3) } ?: targetArticles
+        val target = before?.let { minOf(targetArticles, it.timesTo()) } ?: targetArticles
 
         // Reach Inicio. backToBingHome handles the "already there / tap
         // Inicio tab / relaunch" cascade internally.
@@ -210,10 +211,14 @@ class BingReadToEarnRunner(
                     skippedAds++
                     primitives.scrollDown(0.4f); primitives.idle(300, 500)
                 }
+                next.isVideo -> {
+                    FarmerLog.d("[${account.label}] skip VIDEO (marked): '${next.desc.take(50)}'")
+                    skippedVideos++
+                    primitives.scrollDown(0.4f); primitives.idle(300, 500)
+                }
                 else -> {
-                    // Feed videos autoplay (muted) about a second after entering view and
-                    // the play icon disappears, so decide by motion in the image area.
-                    // The title heuristic only applies when screenshots are unavailable.
+                    // Videos may autoplay (muted) about a second after entering view and
+                    // hide the play icon, so an unmarked card is also checked for motion.
                     primitives.idle(900, 1_200)
                     // The feed may still have been moving when the card was found, so
                     // never act on those bounds: re-read them once it stands still.
@@ -222,9 +227,8 @@ class BingReadToEarnRunner(
                         FarmerLog.d("[${account.label}] card moved out of view before the tap: '${next.desc.take(50)}'")
                         continue
                     }
-                    val playing = looksLikePlayingVideo(card)
-                    if (playing == true || (playing == null && card.isVideo)) {
-                        FarmerLog.d("[${account.label}] skip VIDEO (${if (playing == true) "motion" else "title heuristic"}): '${next.desc.take(50)}'")
+                    if (card.isVideo || looksLikePlayingVideo(card) == true) {
+                        FarmerLog.d("[${account.label}] skip VIDEO (${if (card.isVideo) "marked" else "motion"}): '${next.desc.take(50)}'")
                         skippedVideos++
                         primitives.scrollDown(0.4f); primitives.idle(300, 500)
                         continue
@@ -384,7 +388,7 @@ class BingReadToEarnRunner(
         val ctrlBot = card.title?.boundsB ?: (c.boundsB - c.height * 10 / 100)
 
         var prev = primitives.host.captureScreen() ?: run {
-            FarmerLog.w("  videoCheck: no screenshot (API < 30, capability missing or refused) — using title heuristic")
+            FarmerLog.w("  videoCheck: no screenshot (API < 30, capability missing or refused) — going by the card's marks only")
             return null
         }
         // Two clean pairs (headline still) decide "static". A pair where the headline

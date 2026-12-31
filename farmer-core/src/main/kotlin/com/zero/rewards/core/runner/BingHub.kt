@@ -7,6 +7,14 @@ import com.zero.rewards.core.automation.TreeNode
 /** An "N/M" points counter shown by Bing. */
 internal data class HubProgress(val done: Int, val max: Int) {
     val isComplete: Boolean get() = max > 0 && done >= max
+
+    /** Searches or articles needed to reach [goal] points. */
+    fun timesTo(goal: Int = max): Int = ((goal - done).coerceAtLeast(0) + POINTS_EACH - 1) / POINTS_EACH
+
+    companion object {
+        /** What Bing pays per search and per article. */
+        const val POINTS_EACH = 3
+    }
 }
 
 /** The hub sections whose tasks are opened one by one. */

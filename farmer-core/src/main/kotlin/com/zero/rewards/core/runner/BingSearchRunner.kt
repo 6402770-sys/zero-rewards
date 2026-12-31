@@ -22,14 +22,27 @@ import kotlin.random.Random
  *
  * Does NOT try to detect results via UI text — Bing's results tabs vary too
  * much. Instead, we check that enough time passed AND the Bing app is still
- * foregrounded, which is a reliable proxy.
+ * foregrounded.
+ *
+ * That says nothing about points: on 2026-12-31, from 00:09 to 00:14, 20 searches
+ * loaded their results and Bing counted none, while the same search paid at once an
+ * hour later. So the counter is checked after the first few, and when Bing isn't
+ * counting the rest is left for the final sweep, which runs this same instance again.
+ *
+ * @param count searches wanted in the whole run, however many times [run] is called
  */
 class BingSearchRunner(
     private val primitives: BingPrimitives,
     private val pool: TermPool,
+    private val count: Int,
 ) {
+    /** Points the counter should reach in this run. Null until the first [run] reads it. */
+    private var goal: Int? = null
 
-    suspend fun run(account: Account, targetCount: Int): TaskResult {
+    /** Searches still missing according to the hub; 0 when that can't be known. */
+    internal fun missing(search: HubProgress?): Int = goal?.let { search?.timesTo(it) } ?: 0
+
+    suspend fun run(account: Account): TaskResult {
         if (!primitives.ensureBingForeground()) {
             return TaskResult.Failed("Bing app did not foreground")
         }
@@ -37,13 +50,18 @@ class BingSearchRunner(
         val hub = panel.openHub()
         if (hub?.searchFinished == true) return TaskResult.Skipped("search points already complete")
         val before = hub?.search
+        if (goal == null && before != null) {
+            goal = minOf(before.max, before.done + count * HubProgress.POINTS_EACH)
+        }
+        val wanted = if (before == null) count else missing(before)
+        if (wanted == 0) return TaskResult.Skipped("no searches left to do")
 
         // Make sure we start at the Bing home screen, not on a leftover
         // Cuentas / Rewards / results page from a previous phase.
         primitives.backToBingHome(maxBacks = 5)
         primitives.idle(800, 1_400)
 
-        val terms = pool.take(targetCount)
+        val terms = pool.take(wanted)
         if (terms.isEmpty()) return TaskResult.Skipped("empty term pool")
 
         val minMs = (account.searchDelayMinSec.coerceAtLeast(1)) * 1000L
@@ -53,11 +71,20 @@ class BingSearchRunner(
             FarmerLog.d("[${account.label}] search ${i + 1}/${terms.size} → $term")
             if (performOne(term)) done++ else FarmerLog.w("[${account.label}] search miss: $term")
             primitives.idle(minMs, maxMs)
+
+            if (i + 1 == CHECK_AFTER && terms.size > CHECK_AFTER && done > 0) {
+                if (panel.gainSince(before, enough = 1) { it.search } == 0) {
+                    FarmerLog.w("[${account.label}] search: $done landed and none counted, leaving the rest for later")
+                    return TaskResult.Failed("Bing isn't counting searches right now ($done landed, none paid)")
+                }
+                primitives.backToBingHome()
+                primitives.idle(800, 1_400)
+            }
         }
         if (done == 0) return TaskResult.Failed("no searches landed")
 
         // What Bing actually paid, not an estimate per search.
-        val gained = panel.gainSince(before) { it.search }
+        val gained = panel.gainSince(before, enough = before?.let { goal?.minus(it.done) }) { it.search }
         FarmerLog.i("[${account.label}] search: $done/${terms.size} landed, gained ${gained ?: '?'} (was ${before?.done}/${before?.max})")
         return if (gained == 0) TaskResult.Failed("$done searches landed but Bing paid none")
         else TaskResult.Ok(pointsClaimed = gained ?: 0, detail = "$done/${terms.size} searches")
@@ -143,5 +170,10 @@ class BingSearchRunner(
             return true
         }
         return false
+    }
+
+    private companion object {
+        /** Searches done before checking that Bing is counting them. */
+        const val CHECK_AFTER = 3
     }
 }

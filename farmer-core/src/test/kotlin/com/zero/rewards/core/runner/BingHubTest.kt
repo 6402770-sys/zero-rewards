@@ -135,4 +135,14 @@ class BingHubTest {
         // The home header also shows today's points.
         assertNull(BingHub.read(listOf(n(1, id = "compose_home_root"), n(2, "Puntos de hoy"), n(2, "0/60"))))
     }
+
+    @Test fun `counts the searches and articles still missing`() {
+        assertEquals(20, HubProgress(0, 60).timesTo())
+        assertEquals(1, HubProgress(27, 30).timesTo())
+        assertEquals(1, HubProgress(28, 30).timesTo())
+        assertEquals(0, HubProgress(60, 60).timesTo())
+        // Someone who asked for 5 searches doesn't get 20.
+        assertEquals(5, HubProgress(0, 60).timesTo(goal = 15))
+        assertEquals(0, HubProgress(18, 60).timesTo(goal = 15))
+    }
 }

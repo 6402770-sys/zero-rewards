@@ -30,7 +30,7 @@ import kotlin.random.Random
  *   4. Search N times
  *   5. Read-to-earn (up to 10 articles)
  *   6. Final sweep — read the Rewards hub, retry whatever it still shows as
- *      pending, and take the account's real balance from it.
+ *      pending (searches and articles too), and take the account's real balance from it.
  */
 class FarmRun(
     private val context: Context,
@@ -79,7 +79,7 @@ class FarmRun(
         val primitives = BingPrimitives(host)
         val switcher = BingAccountSwitcher(primitives)
         val panel = BingRewardsPanel(primitives)
-        val pool = newPool(account)
+        val searches = BingSearchRunner(primitives, newPool(account), account.searchCount)
 
         var totalPoints = 0
         var balanceBefore: Int? = null
@@ -139,7 +139,7 @@ class FarmRun(
             // Phase 4: Search.
             if (account.farmSearch && account.searchCount > 0) {
                 runPhase(runId, Phase.SEARCH, null, { totalPoints += it }, account) {
-                    BingSearchRunner(primitives, pool).run(account, account.searchCount)
+                    searches.run(account)
                 }
                 delay(Random.nextLong(2_000L, 5_000L))
             }
@@ -168,6 +168,17 @@ class FarmRun(
                     FarmerLog.i("final sweep: $left still pending in ${phase.kind}")
                     runPhase(runId, phase, "sweep", { totalPoints += it }, account) {
                         BingHubTasksRunner(primitives, section).run(account)
+                    }
+                }
+                // Both runners read the counter themselves and only do what is missing.
+                if (account.farmSearch && searches.missing(hub.search) > 0) {
+                    FarmerLog.i("final sweep: searches at ${hub.search?.done}/${hub.search?.max}")
+                    runPhase(runId, Phase.SEARCH, "sweep", { totalPoints += it }, account) { searches.run(account) }
+                }
+                if (account.farmReadToEarn && hub.reading?.isComplete == false) {
+                    FarmerLog.i("final sweep: reading at ${hub.reading.done}/${hub.reading.max}")
+                    runPhase(runId, Phase.READ_TO_EARN, "sweep", { totalPoints += it }, account) {
+                        BingReadToEarnRunner(primitives).run(account)
                     }
                 }
                 val end = panel.openHub() ?: hub
