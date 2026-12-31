@@ -79,7 +79,19 @@ class FarmRun(
         val primitives = BingPrimitives(host)
         val switcher = BingAccountSwitcher(primitives)
         val panel = BingRewardsPanel(primitives)
-        val searches = BingSearchRunner(primitives, newPool(account), account.searchCount)
+        val session = SessionFixer(
+            email = account.bingEmail,
+            allEmails = db.accountDao().all().map { it.bingEmail },
+            switchTo = switcher::switchTo,
+        )
+        val searches = BingSearchRunner(primitives, newPool(account), account.searchCount) {
+            // Leaves a trace of when this happens: a run that recovers has no other report.
+            if (session.canFix) {
+                FarmerLog.i("session: searches weren't counted, switching to another account and back")
+                ScreenReport.save(context, host, Phase.SEARCH, "first searches weren't counted, switching account and back")
+            }
+            session.fix()
+        }
 
         var totalPoints = 0
         var balanceBefore: Int? = null
@@ -141,6 +153,7 @@ class FarmRun(
                 runPhase(runId, Phase.SEARCH, null, { totalPoints += it }, account) {
                     searches.run(account)
                 }
+                session.requireAccount()
                 delay(Random.nextLong(2_000L, 5_000L))
             }
 
@@ -174,6 +187,7 @@ class FarmRun(
                 if (account.farmSearch && searches.missing(hub.search) > 0) {
                     FarmerLog.i("final sweep: searches at ${hub.search?.done}/${hub.search?.max}")
                     runPhase(runId, Phase.SEARCH, "sweep", { totalPoints += it }, account) { searches.run(account) }
+                    session.requireAccount()
                 }
                 if (account.farmReadToEarn && hub.reading?.isComplete == false) {
                     FarmerLog.i("final sweep: reading at ${hub.reading.done}/${hub.reading.max}")

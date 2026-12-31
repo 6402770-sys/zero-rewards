@@ -24,17 +24,20 @@ import kotlin.random.Random
  * much. Instead, we check that enough time passed AND the Bing app is still
  * foregrounded.
  *
- * That says nothing about points: on 2026-12-31, from 00:09 to 00:14, 20 searches
- * loaded their results and Bing counted none, while the same search paid at once an
- * hour later. So the counter is checked after the first few, and when Bing isn't
- * counting the rest is left for the final sweep, which runs this same instance again.
+ * That says nothing about points. After an account switch Bing's browser can stay signed
+ * in to the PREVIOUS account while the rest of the app has already moved: on 2026-12-31
+ * the 20 searches of one account were paid to the other. It happens now and then, and
+ * nothing on screen tells. So the first searches are a test: if this account's counter
+ * doesn't move, [fixSession] runs and the test is repeated.
  *
  * @param count searches wanted in the whole run, however many times [run] is called
+ * @param fixSession gets Bing's browser onto this account. False when it couldn't be done.
  */
 class BingSearchRunner(
     private val primitives: BingPrimitives,
     private val pool: TermPool,
     private val count: Int,
+    private val fixSession: suspend () -> Boolean,
 ) {
     /** Points the counter should reach in this run. Null until the first [run] reads it. */
     private var goal: Int? = null
@@ -56,38 +59,44 @@ class BingSearchRunner(
         val wanted = if (before == null) count else missing(before)
         if (wanted == 0) return TaskResult.Skipped("no searches left to do")
 
-        // Make sure we start at the Bing home screen, not on a leftover
-        // Cuentas / Rewards / results page from a previous phase.
-        primitives.backToBingHome(maxBacks = 5)
-        primitives.idle(800, 1_400)
-
-        val terms = pool.take(wanted)
-        if (terms.isEmpty()) return TaskResult.Skipped("empty term pool")
-
         val minMs = (account.searchDelayMinSec.coerceAtLeast(1)) * 1000L
         val maxMs = (account.searchDelayMaxSec.coerceAtLeast(account.searchDelayMinSec + 1)) * 1000L
-        var done = 0
-        for ((i, term) in terms.withIndex()) {
-            FarmerLog.d("[${account.label}] search ${i + 1}/${terms.size} → $term")
-            if (performOne(term)) done++ else FarmerLog.w("[${account.label}] search miss: $term")
-            primitives.idle(minMs, maxMs)
-
-            if (i + 1 == CHECK_AFTER && terms.size > CHECK_AFTER && done > 0) {
-                if (panel.gainSince(before, enough = 1) { it.search } == 0) {
-                    FarmerLog.w("[${account.label}] search: $done landed and none counted, leaving the rest for later")
-                    return TaskResult.Failed("Bing isn't counting searches right now ($done landed, none paid)")
-                }
-                primitives.backToBingHome()
-                primitives.idle(800, 1_400)
+        var tried = 0
+        var landed = 0
+        suspend fun search(times: Int) {
+            // Start at the Bing home screen, not on a leftover Cuentas / Rewards / results page.
+            primitives.backToBingHome(maxBacks = 5)
+            primitives.idle(800, 1_400)
+            for (term in pool.take(times)) {
+                FarmerLog.d("[${account.label}] search ${++tried} ($wanted wanted) → $term")
+                if (performOne(term)) landed++ else FarmerLog.w("[${account.label}] search miss: $term")
+                primitives.idle(minMs, maxMs)
             }
         }
-        if (done == 0) return TaskResult.Failed("no searches landed")
+
+        val testSize = minOf(TEST_SEARCHES, wanted)
+        val tested = testAndFix(fixSession) {
+            val landedBefore = landed
+            search(testSize)
+            // Nothing landed: that isn't a session problem, and the count below reports it.
+            if (landed == landedBefore) null
+            else panel.gainSince(before, enough = testSize * HubProgress.POINTS_EACH) { it.search }
+                .also { FarmerLog.i("[${account.label}] search: test of $testSize gained ${it ?: '?'}") }
+        }
+        if (tested == 0) {
+            return TaskResult.Failed("Bing isn't counting searches for this account ($landed landed, none paid)")
+        }
+        val rest = wanted - (tested?.div(HubProgress.POINTS_EACH) ?: testSize)
+        if (rest > 0) search(rest)
+
+        if (tried == 0) return TaskResult.Skipped("empty term pool")
+        if (landed == 0) return TaskResult.Failed("no searches landed")
 
         // What Bing actually paid, not an estimate per search.
         val gained = panel.gainSince(before, enough = before?.let { goal?.minus(it.done) }) { it.search }
-        FarmerLog.i("[${account.label}] search: $done/${terms.size} landed, gained ${gained ?: '?'} (was ${before?.done}/${before?.max})")
-        return if (gained == 0) TaskResult.Failed("$done searches landed but Bing paid none")
-        else TaskResult.Ok(pointsClaimed = gained ?: 0, detail = "$done/${terms.size} searches")
+        FarmerLog.i("[${account.label}] search: $landed/$tried landed, gained ${gained ?: '?'} (was ${before?.done}/${before?.max})")
+        return if (gained == 0) TaskResult.Failed("$landed searches landed but Bing paid none")
+        else TaskResult.Ok(pointsClaimed = gained ?: 0, detail = "$landed/$tried searches")
     }
 
     private suspend fun performOne(term: String): Boolean {
@@ -173,7 +182,17 @@ class BingSearchRunner(
     }
 
     private companion object {
-        /** Searches done before checking that Bing is counting them. */
-        const val CHECK_AFTER = 3
+        /** Two, because Bing may not pay a single one that repeats a term. */
+        const val TEST_SEARCHES = 2
     }
+}
+
+/**
+ * Runs [test], and once more if it gained nothing and [fix] could be applied.
+ *
+ * @return what the last test gained; null when it can't be known, which is not a reason to fix
+ */
+internal suspend fun testAndFix(fix: suspend () -> Boolean, test: suspend () -> Int?): Int? {
+    val gained = test()
+    return if (gained == 0 && fix()) test() else gained
 }
